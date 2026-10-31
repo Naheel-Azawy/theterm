@@ -27,20 +27,22 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
-#
-#
+
 # THETERM is used to automatically open terminal emulators in tmux
 # sessions and connect to deattached sessions. It also tries to start
 # in the directory of the current X window.
-# Depends on: tmux, xprop, xdotool
+# Depends on: tmux, xprop, xdotool (Linux, uses /proc)
 
 # Name of this script
-BINAME=$(basename "$0")
+BINAME=${0##*/}
 
-# Full path to this script
-BINPATH=$(realpath "$0")
+# Prefix given to tmux sessions that should not be re-attached
+IGNORED_PREFIX='ignored-'
 
-# Get last PID before any mess happen
+# Walk down the process tree starting at PID "$1" for as long as every
+# process has exactly one child, i.e. stop at the first process that
+# branches or has no children. This is the process actually focused in
+# the terminal. Sets PID and CMD (the kernel's name for the process).
 # example:
 # fish(13890)---bash(23328)---lf(6422)-+-lf(6428)-+-{lf}(6432)
 #                                 ^    |          |-{lf}(6433)
@@ -48,208 +50,220 @@ BINPATH=$(realpath "$0")
 #                                 |    |-sh(6431)
 #                 "Get this" --- /     |-{lf}(6423)
 #                                      |   ...
-# getgoodpid_from_tree() {
-#     PID="$1"
-#     [ "$TREE_DIF" = '' ] && TREE_DIF=0
-#     pstree -lpAT "$PID" |
-#         # Ignore subprocesses of this script
-#         awk -F"---$BINAME" '{print $1}' |
-#         # First line
-#         head -n1 |
-#         # Left side in the left tree
-#         awk -F'---' '{print $NF}' |
-#         # Get rid of garbage on the right
-#         awk -F')' '{print $1}' |
-#         # The command and PID, to be evaled
-#         sed -En 's/(.+)\(([0-9]+).*/CMD="\1";PID=\2/p'
-# }
-
-# Get the PID of the last process controlling stdout.
-# However this is too expensive. Maybe try `fuser -vm`.
-# But that lists all processes controlling /dev/pts.
-# For now we'll stick to lsof for convenience. Might
-# change this in the near future if turners out to be
-# too too slow.
-# getgoodpid_from_of() {
-#     # lsof is too too slow. The dead code below
-#     # is left for future reference. TODO: cleanup
-#     getgoodpid_from_tree
-#     # lsof "/proc/$PID/fd/1" | tail -n 1 |
-#     #     awk '{print "CMD="$1"; PID="$2}'
-# }
-
-getgoodpid_from_tree_new() {
-    pstree -lpAT "$1"                   |
-        head -n1                        |
-        perl -pe 's/(.+?)\-\+\-.+/\1/p' |
-        awk -F'---' '{print $NF}'       |
-        sed -rn 's/(.+)\(([0-9]+)\)/CMD="\1";PID=\2/p'
+# Only /proc is read, no external process is spawned (the former
+# pstree|head|perl|awk|sed pipeline cost five forks per call).
+leaf_process() {
+    PID=$1
+    CMD=''
+    while :; do
+        kids=''
+        have_children_file=''
+        for f in /proc/"$PID"/task/*/children; do
+            [ -r "$f" ] || continue
+            have_children_file=1
+            # The file has no trailing newline: read fails but still fills $line
+            line=''
+            read -r line < "$f" ||:
+            kids="$kids $line"
+        done
+        # Kernels built without CONFIG_PROC_CHILDREN
+        [ "$have_children_file" ] || kids=$(pgrep -P "$PID" 2>/dev/null)
+        # shellcheck disable=SC2086
+        set -- $kids
+        [ $# -eq 1 ] || break
+        PID=$1
+    done
+    { read -r CMD < "/proc/$PID/comm"; } 2>/dev/null ||:
 }
 
-# TODO: if this interface is better, switch to it later
-getgoodpid_from_tree() { getgoodpid_from_tree_new "$@"; }
-getgoodpid_from_of()   { getgoodpid_from_tree_new "$@"; }
-
-# TODO: try ls -i then find?
-# e.g.:
-# lsof /proc/470704/fd/1
-# TO:
-# ls -il /proc/470704/fd/1
-# find /proc/*/fd/ -inum 2038334 2>/dev/null
-
-# Get the current working directory based on the focused X window
-xpwd() {
-
+# Resolve everything known about the focused X window. Sets:
+# CWD, PID, CMD, TMUXS (tmux session) and XPWD_LEVEL (at which level
+# CWD was found). Prints nothing, so it runs in the current shell.
+xpwd_resolve() {
     CWD=''
-
-    # Get window ID
-    ID=$(xdotool getactivewindow)
-
-    # Window details
-    DET=$(xprop -id "$ID")
-
-    # Get PID of process whose window this is
-    PID=$(echo "$DET" | grep -m 1 PID | cut -d " " -f 3)
-
-    # Window class name
-    CLASS=$(echo "$DET" | grep -m 1 WM_CLASS | sed -En 's/.+"(.+)".*/\1/p')
-
-    # At which level CWD was found
+    PID=''
+    CMD=''
+    TMUXS=''
     XPWD_LEVEL=0
+    CLASS=''
+    TITLE_LINE=''
+
+    ID=$(xdotool getactivewindow 2>/dev/null) || return 1
+
+    # Only the properties needed are requested from X
+    while IFS= read -r line; do
+        case $line in
+            '_NET_WM_PID(CARDINAL) = '*)       PID=${line#*= } ;;
+            'WM_CLASS(STRING) = '*)            v=${line##*, }; v=${v#\"}; CLASS=${v%\"} ;;
+            '_NET_WM_NAME(UTF8_STRING) = '*)   TITLE_LINE=$line ;;
+        esac
+    done <<EOT
+$(xprop -id "$ID" _NET_WM_PID WM_CLASS _NET_WM_NAME 2>/dev/null)
+EOT
 
     # Class specific special cases
-    case "$CLASS" in
+    case $CLASS in
         Evince)
-            # The PDF file must be under on the the process's file descriptors
-            FDS="/proc/$PID/fd"
-            for f in $FDS/*; do
-                l="$(readlink "$f")"
-                if echo "$l" | grep -q '\.pdf$'; then
-                    CWD=$(dirname "$l")
-                    PID=''
-                    XPWD_LEVEL=1
-                    break
-                fi
-            done
+            # The PDF file must be under one of the process's file descriptors
+            if [ -n "$PID" ]; then
+                while IFS= read -r l; do
+                    case $l in
+                        *.pdf)
+                            CWD=${l%/*}
+                            CWD=${CWD:-/}
+                            PID=''
+                            XPWD_LEVEL=1
+                            break ;;
+                    esac
+                done <<EOT
+$(readlink /proc/"$PID"/fd/* 2>/dev/null)
+EOT
+            fi
             ;;
 
         jetbrains-studio)
-            P=$(echo "$DET" |
+            P=$(printf '%s\n' "$TITLE_LINE" |
                     sed -En 's@_NET_WM_NAME.+\".*\[(.+)\].*\[.*\"@\1@p' |
                     sed "s@~@$HOME@")
             if ! [ -d "$P" ]; then
-                P=$(echo "$DET" |
+                P=$(printf '%s\n' "$TITLE_LINE" |
                         sed -En 's@_NET_WM_NAME.+\".*\[(.+)\].*\"@\1@p' |
                         sed "s@~@$HOME@")
             fi
             if [ -d "$P" ]; then
-                CWD="$P"
+                CWD=$P
                 PID=''
                 XPWD_LEVEL=1
             fi
             ;;
     esac
 
-    if [ -n "$PID" ]; then
+    [ -n "$PID" ] || return 0
 
-        # is an emacs instance
-        if ps -p "$PID" -o command | grep emacs -q; then
+    comm=''
+    { read -r comm < "/proc/$PID/comm"; } 2>/dev/null ||:
 
-            CWD=$(emacsclient --no-wait --eval '(buffer-file-name (switch-to-buffer (other-buffer (current-buffer) 1))))' |
+    case $comm in
+        *emacs*)
+            # Ask the emacs server for the file of the other buffer
+            CWD=$(emacsclient --no-wait --eval '(buffer-file-name (switch-to-buffer (other-buffer (current-buffer) 1)))' 2>/dev/null |
                       cut -d '"' -f2)
             CWD=$(dirname "$CWD")
+            CMD=$comm
             XPWD_LEVEL=2
+            ;;
 
-        else
-
-            eval "$(getgoodpid_from_tree "$PID")"
+        *)
+            leaf_process "$PID"
             XPWD_LEVEL=3
-            # Get tmux PID if any
-            # Get the tmux client connected session PID
-            TMUXC=$(tmux list-clients -F '#{client_pid} #{session_name}' | grep "$PID")
-            [ "$TMUXC" != '' ] && {
-                # Get tmux session
-                TMUXS=$(echo "$TMUXC" | awk '{print $2}')
-                # if only tmux session needed
-                [ "$1" = '--tmux-session' ] && echo "$TMUXS" && return
-                # PID running on the tmux session
-                PID=$(tmux list-sessions -F "#{?#{==:#{session_name},$TMUXS},aaa,nnn} #{pane_pid}" | grep aaa | awk '{print $2}')
-            }
-            eval "$(getgoodpid_from_of "$PID")"
+
+            # If the leaf is a tmux client, one tmux call gives its
+            # session and the PID running in the session's active pane
+            pane_pid=''
+            while read -r cpid ppid sname; do
+                if [ "$cpid" = "$PID" ]; then
+                    TMUXS=$sname
+                    pane_pid=$ppid
+                    break
+                fi
+            done <<EOT
+$(tmux list-clients -F '#{client_pid} #{pane_pid} #{session_name}' 2>/dev/null)
+EOT
+
+            # If only the tmux session is needed, nothing else is
+            [ "$MODE" = tmux-session ] && return 0
+
+            if [ -n "$pane_pid" ]; then
+                leaf_process "$pane_pid"
+            fi
             XPWD_LEVEL=4
+
             # If we find the working directory, run the command in that directory
             if [ -e "/proc/$PID/cwd" ]; then
                 CWD=$(readlink "/proc/$PID/cwd")
                 XPWD_LEVEL=5
             fi
-        fi
-
-    fi
-
-    case "$1" in
-        --good-pid)
-            echo "$PID" ;;
-        --info)
-            [ "$CMD" ] || CMD=$(ps -p "$PID" -o command -h)
-            echo "PID=$PID"
-            echo "CMD='$CMD'"
-            echo "CWD='$CWD'"
-            echo "XPWD_LEVEL=$XPWD_LEVEL"
-            echo "TMUX_SESSION='$TMUXS'" ;;
-        *)
-            echo "$CWD" ;;
+            ;;
     esac
+}
+
+# Get the current working directory based on the focused X window
+xpwd() {
+    MODE=cwd
+    xpwd_resolve ||:
+    printf '%s\n' "$CWD"
 }
 
 # Get the current tmux session based on the focused X window
 tmuxsession() {
-    xpwd --tmux-session
+    MODE=tmux-session
+    xpwd_resolve ||:
+    printf '%s\n' "$TMUXS"
 }
 
 # Output a good PID the represents whats actually focused on the screen
 good_pid() {
-    xpwd --good-pid
+    MODE=good-pid
+    xpwd_resolve ||:
+    printf '%s\n' "$PID"
 }
 
 # Outputs general info about the current terminal window. To be `eval`ed
 info() {
-    xpwd --info
+    MODE=info
+    xpwd_resolve ||:
+    echo "PID=$PID"
+    echo "CMD='$CMD'"
+    echo "CWD='$CWD'"
+    echo "XPWD_LEVEL=$XPWD_LEVEL"
+    echo "TMUX_SESSION='$TMUXS'"
 }
 
 # Start a tmux session or attach to deattached session if any
 tmuxquick() {
     if [ "$TS" ]; then
-        LS=$(tmux ls -F '#{session_name}' | grep "$TS")
-        if [ "$LS" ]; then
-            exec tmux a -t "$TS"
+        # "=" makes tmux match the session name exactly, not as a prefix
+        if tmux has-session -t "=$TS" 2>/dev/null; then
+            exec tmux attach-session -t "=$TS"
         else
             exec tmux new-session -s "$TS" "$@"
         fi
-    else
-        S=$(tmux ls -F '#{session_name} #{?session_attached,aaa,nnn}' 2>/dev/null \
-                | grep nnn | grep -v ignored | tail -n 1 | awk '{print $1}')
-        # If no unattached sessions or args available, create new one
-        [ ! "$S" ] || [ $# != 0 ] && exec tmux new-session "$@"
-        # If any tmux session is not attached, attach to it
-        exec tmux a -t "$S"
     fi
+    # Last detached session that is not ignored (one tmux call, one awk)
+    S=$(tmux list-sessions -F '#{session_attached} #{session_name}' 2>/dev/null |
+            awk -v p="$IGNORED_PREFIX" '
+                $1 == 0 {
+                    n = substr($0, 3)
+                    if (index(n, p) != 1) s = n
+                }
+                END { print s }')
+    # If no unattached sessions or args available, create new one
+    if [ -z "$S" ] || [ $# != 0 ]; then
+        exec tmux new-session "$@"
+    fi
+    exec tmux attach-session -t "=$S"
 }
 
 # Start THE terminal
 starterm() {
+    # Resolved before any cd, $0 may be a relative path
+    BINPATH=$(realpath "$0")
     if [ "$1" = '--nocd' ]; then
         shift
     else
-        cd "$(xpwd)" ||:
+        xpwd_resolve ||:
+        if [ -d "$CWD" ]; then cd "$CWD" ||:; fi
     fi
     if [ ! "$THETERM_TERM" ]; then
         if   command -v gtrm  >/dev/null; then THETERM_TERM=gtrm
         elif command -v st    >/dev/null; then THETERM_TERM=st
         elif command -v urxvt >/dev/null; then THETERM_TERM=urxvt
         elif command -v xterm >/dev/null; then THETERM_TERM=xterm
-        else echo 'No supported terminal found' && return 1
+        else echo 'No supported terminal found' >&2 && return 1
         fi
     fi
+    # $TARGS is split on purpose, it holds extra terminal arguments
+    # shellcheck disable=SC2086
     if [ "$TS" ]; then
         exec "$THETERM_TERM" $TARGS -e "$BINPATH" --tmuxs "$TS" "$@"
     else
@@ -259,30 +273,32 @@ starterm() {
 
 # Ignore the current tmux session in the x window
 tmuxignore() {
-    S="$1"
+    S=$1
     [ "$S" = '' ] && S=$(tmuxsession)
     [ "$S" = '' ] && return
-    echo "$S" | grep -q 'ignored' && return # only if not already ignored
-    tmux rename-session -t "$S" "ignored-$S"
-    echo "ignored-$S"
+    case $S in "$IGNORED_PREFIX"*) return ;; esac # only if not already ignored
+    tmux rename-session -t "=$S" "$IGNORED_PREFIX$S" && echo "$IGNORED_PREFIX$S"
 }
 
 # Unignore the current tmux session in the x window
 tmuxunignore() {
-    S="$1"
+    S=$1
     [ "$S" = '' ] && S=$(tmuxsession)
     [ "$S" = '' ] && return
-    N=$(echo "$S" | sed -En 's/ignored-(.+)/\1/p')
-    echo "$S" | grep -q 'ignored' && \
-        tmux rename-session -t "$S" "$N" && \
-        echo "$N"
+    case $S in
+        "$IGNORED_PREFIX"?*)
+            N=${S#"$IGNORED_PREFIX"}
+            tmux rename-session -t "=$S" "$N" && echo "$N" ;;
+    esac
 }
 
 # Unignore all tmux sessions
 tmuxunignoreall() {
-    tmux ls -F '#{session_name}' | grep 'ignored-' | \
-        while read -r line; do
-            tmuxunignore "$line" >/dev/null
+    tmux list-sessions -F '#{session_name}' 2>/dev/null |
+        while IFS= read -r line; do
+            case $line in
+                "$IGNORED_PREFIX"*) tmuxunignore "$line" >/dev/null ;;
+            esac
         done
 }
 
@@ -292,15 +308,18 @@ tmuxunignoreall() {
 #  2: is tmux session but don't know how to exit
 windowkill() {
     # Send keys base on the currnet command.
+    # The window title is expected to end with "tmux SESSION:PID"
+    TITLE=$(xdotool getactivewindow getwindowname 2>/dev/null)
+    REST=${TITLE##* - tmux }
+    [ "$REST" != "$TITLE" ] || return 1
+    SESSION=${REST%%:*}
+    PID=${REST#*:}
+    case $SESSION$PID in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    [ "$SESSION" != "$REST" ] || return 1
 
-    TITLE=$(xdotool getactivewindow getwindowname)
-    INFO=$(echo "$TITLE" |
-               sed -En 's/.+ - tmux ([0-9]+):([0-9]+)/SESSION=\1;PID=\2/p')
-    [ "$INFO" ] || return 1
-    eval "$INFO"
-    eval "$(getgoodpid_from_of "$PID")"
-
-    # echo "$CMD $SESSION $PID"
+    leaf_process "$PID"
 
     case "$CMD" in
         fish|zsh|xonsh|bash|dash|sh)
@@ -324,31 +343,40 @@ windowkill() {
 }
 
 help() {
-    echo "usage: $BINAME [OPTION]... [COMMANDS]
-  -e, --command=COMMANDS        Execute the given COMMANDS in arguments
+    echo "usage: $BINAME [-s SESSION] [-a TERMINAL_ARGS] [OPTION]... [COMMANDS]
+  -s SESSION                    Use the named tmux session (attach or create)
+  -a TERMINAL_ARGS              Extra arguments for the terminal emulator
+  -e, --command COMMANDS        Execute the given COMMANDS in arguments
   --nocd                        Run without changing directory
-  --tmux=COMMANDS               Starts a tmux session running the COMMANDS
-  --tmux-ignore=TMUXSESSION     Ignore the TMUXSESSION
-  --tmux-unignore=TMUXSESSION   Unignore the TMUXSESSION
+  --tmux COMMANDS               Starts a tmux session running the COMMANDS
+  --tmux-ignore [TMUXSESSION]   Ignore the TMUXSESSION (default: the focused one)
+  --tmux-unignore [TMUXSESSION] Unignore the TMUXSESSION (default: the focused one)
   --tmux-unignore-all           Unignore all tmux sessions
   --info                        Print general info about the X window
   --xpwd                        Print working directory based on the X window
   --tmux-session                Print tmux session based on the X window
+  --good-pid                    Print the PID of what is focused in the X window
   --kill-window                 Attempt to kill a terminal X window
   -h, --help                    Show this help"
-    exit 1
 }
 
 main() {
-    [ "$1" = '-s' ] && TS="$2"    && shift 2
-    [ "$1" = '-a' ] && TARGS="$2" && shift 2
+    while :; do
+        case $1 in
+            -s|-a)
+                [ $# -ge 2 ] || { echo "$BINAME: option $1 needs an argument" >&2; exit 2; }
+                if [ "$1" = '-s' ]; then TS=$2; else TARGS=$2; fi
+                shift 2 ;;
+            *) break ;;
+        esac
+    done
     case "$1" in
         --info)                         info                ;;
         --xpwd)                         xpwd                ;;
         --tmux-session)                 tmuxsession         ;;
         --good-pid)                     good_pid            ;;
         --tmux)              shift   && tmuxquick       "$@";;
-        --tmuxs)  TS="$2" && shift 2 && tmuxquick       "$@";;
+        --tmuxs)  TS=$2   && shift 2 && tmuxquick       "$@";;
         --tmux-ignore)       shift   && tmuxignore      "$@";;
         --tmux-unignore)     shift   && tmuxunignore    "$@";;
         --tmux-unignore-all)            tmuxunignoreall     ;;
