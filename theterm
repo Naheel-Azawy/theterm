@@ -32,6 +32,7 @@
 # sessions and connect to deattached sessions. It also tries to start
 # in the directory of the current X window.
 # Depends on: tmux, xprop, xdotool (Linux, uses /proc)
+# Made for ntrm, and works with other terminals: gtrm, st, urxvt, xterm
 
 # Name of this script
 BINAME=${0##*/}
@@ -39,41 +40,125 @@ BINAME=${0##*/}
 # Prefix given to tmux sessions that should not be re-attached
 IGNORED_PREFIX='ignored-'
 
-# Walk down the process tree starting at PID "$1" for as long as every
-# process has exactly one child, i.e. stop at the first process that
-# branches or has no children. This is the process actually focused in
-# the terminal. Sets PID and CMD (the kernel's name for the process).
-# example:
-# fish(13890)---bash(23328)---lf(6422)-+-lf(6428)-+-{lf}(6432)
-#                                 ^    |          |-{lf}(6433)
-#                                 |    |          |    ...
-#                                 |    |-sh(6431)
-#                 "Get this" --- /     |-{lf}(6423)
-#                                      |   ...
-# Only /proc is read, no external process is spawned (the former
-# pstree|head|perl|awk|sed pipeline cost five forks per call).
-leaf_process() {
-    PID=$1
-    CMD=''
-    while :; do
-        kids=''
-        have_children_file=''
-        for f in /proc/"$PID"/task/*/children; do
-            [ -r "$f" ] || continue
-            have_children_file=1
-            # The file has no trailing newline: read fails but still fills $line
-            line=''
-            read -r line < "$f" ||:
-            kids="$kids $line"
-        done
-        # Kernels built without CONFIG_PROC_CHILDREN
-        [ "$have_children_file" ] || kids=$(pgrep -P "$PID" 2>/dev/null)
-        # shellcheck disable=SC2086
-        set -- $kids
-        [ $# -eq 1 ] || break
-        PID=$1
+# The fields of /proc/PID/stat that say how a process relates to its
+# terminal. Sets STATE, PARENT, PGRP, SID, TTYNR and TPGID (the process group
+# in the foreground of that terminal). Only /proc is read, no process is
+# spawned.
+proc_stat() {
+    STATE='' PARENT='' PGRP='' SID='' TTYNR=0 TPGID=-1
+    line=''
+    { read -r line < "/proc/$1/stat"; } 2>/dev/null
+    [ "$line" ] || return 1
+    # The name is in parentheses and may contain anything, also ")"
+    line=${line##*) }
+    # shellcheck disable=SC2086
+    set -- $line
+    STATE=$1 PARENT=$2 PGRP=$3 SID=$4 TTYNR=$5 TPGID=$6
+}
+
+# The kernel's name of a process. Sets COMM
+proc_comm() {
+    COMM=''
+    { read -r COMM < "/proc/$1/comm"; } 2>/dev/null ||:
+}
+
+# Sets KIDS
+children() {
+    KIDS=''
+    have_children_file=''
+    for f in /proc/"$1"/task/*/children; do
+        [ -r "$f" ] || continue
+        have_children_file=1
+        # The file has no trailing newline: read fails but still fills $line
+        line=''
+        { read -r line < "$f"; } 2>/dev/null ||:
+        KIDS="$KIDS $line"
     done
-    { read -r CMD < "/proc/$PID/comm"; } 2>/dev/null ||:
+    # Kernels built without CONFIG_PROC_CHILDREN
+    [ "$have_children_file" ] || KIDS=$(pgrep -P "$1" 2>/dev/null)
+}
+
+# From the process "$1" of a terminal (usually its shell) to the one the user
+# is dealing with. Sets PID and CMD (the kernel's name for the process).
+#
+# The terminal knows which process group is in its foreground, so jobs in the
+# background do not matter. From the leader of that group we go on to its
+# child for as long as there is exactly one in the group, e.g.
+#   zsh --- fmz --- emacs
+# The ntrm of a script does not count: it draws for the script, and stays in
+# the directory in which it was started.
+foreground() {
+    PID=$1
+    if proc_stat "$1" && [ "$TPGID" -gt 0 ] && [ "$TPGID" != "$PGRP" ]; then
+        group=$TPGID
+        if [ -d "/proc/$group" ]; then
+            PID=$group
+        else
+            # The leader has ended, as the first one of a pipeline may
+            children "$1"
+            for kid in $KIDS; do
+                proc_stat "$kid" && [ "$PGRP" = "$group" ] && PID=$kid && break
+            done
+        fi
+    fi
+    while proc_stat "$PID"; do
+        group=$PGRP
+        next=''
+        children "$PID"
+        for kid in $KIDS; do
+            proc_stat "$kid" && [ "$PGRP" = "$group" ] && [ "$STATE" != Z ] || continue
+            proc_comm "$kid"
+            case $COMM in ntrm|ntrm-ui) continue ;; esac
+            [ "$next" ] && next='' && break
+            next=$kid
+        done
+        [ "$next" ] || break
+        PID=$next
+    done
+    proc_comm "$PID"
+    CMD=$COMM
+}
+
+# Working directory of PID, or of the closest parent that lets us know
+# (not those of another user, like sudo). Goes up to "$1" at most. Sets CWD
+cwd_of_pid() {
+    p=$PID
+    while [ "${p:-0}" -gt 1 ]; do
+        CWD=$(readlink "/proc/$p/cwd" 2>/dev/null) && [ -d "$CWD" ] && return 0
+        [ "$p" = "$1" ] && break
+        proc_stat "$p" || break
+        p=$PARENT
+    done
+    CWD=''
+    return 1
+}
+
+# Directory of the buffer shown by the emacs with the PID "$1", if that emacs
+# runs a server. A busy emacs must not keep us waiting. Sets CWD
+emacs_cwd() {
+    out=$(timeout 1 emacsclient --eval "(and (= (emacs-pid) $1)
+        (with-current-buffer (window-buffer (selected-window))
+          (and (not (file-remote-p default-directory))
+               (expand-file-name default-directory))))" 2>/dev/null) || return 1
+    case $out in '"'*'"') ;; *) return 1 ;; esac
+    out=${out#?}
+    out=$(printf '%s\n' "${out%?}" | sed 's/\\\(.\)/\1/g')
+    [ -d "$out" ] || return 1
+    [ "$out" = / ] || out=${out%/}
+    CWD=$out
+}
+
+# The program that the terminal emulator "$1" runs: its child that leads a
+# session on a terminal. Sets LEADER
+terminal_child() {
+    LEADER=''
+    children "$1"
+    for kid in $KIDS; do
+        proc_stat "$kid" && [ "$SID" = "$kid" ] && [ "$TTYNR" != 0 ] || continue
+        LEADER=$kid
+        return 0
+    done
+    return 1
 }
 
 # Resolve everything known about the focused X window. Sets:
@@ -144,47 +229,86 @@ EOT
     { read -r comm < "/proc/$PID/comm"; } 2>/dev/null ||:
 
     case $comm in
-        *emacs*)
-            # Ask the emacs server for the file of the other buffer
-            CWD=$(emacsclient --no-wait --eval '(buffer-file-name (switch-to-buffer (other-buffer (current-buffer) 1)))' 2>/dev/null |
-                      cut -d '"' -f2)
-            CWD=$(dirname "$CWD")
-            CMD=$comm
-            XPWD_LEVEL=2
-            ;;
-
         *)
-            leaf_process "$PID"
-            XPWD_LEVEL=3
+            WINPID=$PID
 
-            # If the leaf is a tmux client, one tmux call gives its
-            # session and the PID running in the session's active pane
+            # The tmux client in this window: its session on the terminal was
+            # started by the process that owns the window. One process may own
+            # several windows, then the title tells which session is meant
             pane_pid=''
-            while read -r cpid ppid sname; do
-                if [ "$cpid" = "$PID" ]; then
+            pane_cwd=''
+            while IFS=' ' read -r cpid ppid sname pcwd; do
+                proc_stat "$cpid" || continue
+                [ "$SID" = "$cpid" ] || proc_stat "$SID" || continue
+                [ "$PARENT" = "$WINPID" ] || continue
+                sname=$(unspace "$sname")
+                titled=''
+                case $TITLE_LINE in *" - tmux $sname:"*) titled=1 ;; esac
+                if [ -z "$pane_pid" ] || [ "$titled" ]; then
                     TMUXS=$sname
                     pane_pid=$ppid
-                    break
+                    pane_cwd=$pcwd
                 fi
+                [ "$titled" ] && break
             done <<EOT
-$(tmux list-clients -F '#{client_pid} #{pane_pid} #{session_name}' 2>/dev/null)
+$(tmux list-clients -F '#{client_pid} #{pane_pid} #{s/ /%20/:#{s/%/%25/:session_name}} #{pane_current_path}' 2>/dev/null)
 EOT
+            XPWD_LEVEL=3
 
             # If only the tmux session is needed, nothing else is
             [ "$MODE" = tmux-session ] && return 0
 
-            if [ -n "$pane_pid" ]; then
-                leaf_process "$pane_pid"
+            if [ "$pane_pid" ]; then
+                top=$pane_pid
+                foreground "$top"
+            # (a shell in a buffer of emacs is not what its window shows)
+            elif [ "${comm#*emacs}" = "$comm" ] && terminal_child "$WINPID"; then
+                top=$LEADER
+                foreground "$top"
+            else
+                # Not a terminal. The window of an ntrm menu or script
+                # belongs to the program that started it
+                CMD=$comm
+                proc_stat "$PID" ||:
+                case $comm in
+                    ntrm|ntrm-ui)
+                        if [ "${PARENT:-0}" -gt 1 ]; then
+                            PID=$PARENT
+                            proc_comm "$PID"
+                            CMD=$COMM
+                        fi ;;
+                esac
+                top=$PID
             fi
             XPWD_LEVEL=4
+            [ "$MODE" = kill ] && return 0
 
-            # If we find the working directory, run the command in that directory
-            if [ -e "/proc/$PID/cwd" ]; then
-                CWD=$(readlink "/proc/$PID/cwd")
+            case $CMD in
+                *emacs*) emacs_cwd "$PID" && XPWD_LEVEL=5 && return 0 ;;
+            esac
+            if cwd_of_pid "$top"; then
+                XPWD_LEVEL=5
+            elif [ -d "$pane_cwd" ]; then
+                CWD=$pane_cwd
                 XPWD_LEVEL=5
             fi
             ;;
     esac
+}
+
+# tmux prints names with their spaces as %20, see xpwd_resolve
+unspace() {
+    case $1 in
+        *%*) printf '%s\n' "$1" | sed 's/%20/ /g; s/%25/%/g' ;;
+        *)   printf '%s\n' "$1" ;;
+    esac
+}
+
+# In single quotes, for the shell that evaluates --info
+quote() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
 }
 
 # Get the current working directory based on the focused X window
@@ -213,10 +337,10 @@ info() {
     MODE=info
     xpwd_resolve ||:
     echo "PID=$PID"
-    echo "CMD='$CMD'"
-    echo "CWD='$CWD'"
+    echo "CMD=$(quote "$CMD")"
+    echo "CWD=$(quote "$CWD")"
     echo "XPWD_LEVEL=$XPWD_LEVEL"
-    echo "TMUX_SESSION='$TMUXS'"
+    echo "TMUX_SESSION=$(quote "$TMUXS")"
 }
 
 # Start a tmux session or attach to deattached session if any
@@ -255,13 +379,17 @@ starterm() {
         if [ -d "$CWD" ]; then cd "$CWD" ||:; fi
     fi
     if [ ! "$THETERM_TERM" ]; then
-        if   command -v gtrm  >/dev/null; then THETERM_TERM=gtrm
+        if   command -v ntrm  >/dev/null; then THETERM_TERM=ntrm
+        elif command -v gtrm  >/dev/null; then THETERM_TERM=gtrm
         elif command -v st    >/dev/null; then THETERM_TERM=st
         elif command -v urxvt >/dev/null; then THETERM_TERM=urxvt
         elif command -v xterm >/dev/null; then THETERM_TERM=xterm
         else echo 'No supported terminal found' >&2 && return 1
         fi
     fi
+    # The new window is not in the pane we may have been started from: tmux
+    # would refuse to start in it
+    unset TMUX TMUX_PANE
     # $TARGS is split on purpose, it holds extra terminal arguments
     # shellcheck disable=SC2086
     if [ "$TS" ]; then
@@ -307,35 +435,39 @@ tmuxunignoreall() {
 #  1: not a tmux session window
 #  2: is tmux session but don't know how to exit
 windowkill() {
-    # Send keys base on the currnet command.
-    # The window title is expected to end with "tmux SESSION:PID"
-    TITLE=$(xdotool getactivewindow getwindowname 2>/dev/null)
-    REST=${TITLE##* - tmux }
-    [ "$REST" != "$TITLE" ] || return 1
-    SESSION=${REST%%:*}
-    PID=${REST#*:}
-    case $SESSION$PID in
-        '' | *[!0-9]*) return 1 ;;
-    esac
-    [ "$SESSION" != "$REST" ] || return 1
+    # Something drawn by ntrm, like fmz, gets its keys from the window. The
+    # keys that tmux sends would never reach it
+    WID=$(xdotool getactivewindow 2>/dev/null) || return 1
+    WPID=$(xdotool getwindowpid "$WID" 2>/dev/null) &&
+        ntrm key --pid="$WPID" ctrl-q esc 2>/dev/null && return 0
 
-    leaf_process "$PID"
+    # Send keys based on the current command
+    MODE=kill
+    xpwd_resolve ||:
+    [ "$TMUXS" ] || return 1
+    T="=$TMUXS:"
+
+    # Scrolling back or searching: the keys would go to that
+    [ "$(tmux display-message -p -t "$T" '#{pane_in_mode}')" = 0 ] ||
+        tmux send-keys -t "$T" -X cancel
 
     case "$CMD" in
         fish|zsh|xonsh|bash|dash|sh)
-            tmux send-keys -t "$SESSION" C-c
+            tmux send-keys -t "$T" C-c
             sleep .1
-            tmux send-keys -t "$SESSION" 'exit 0' ENTER 2>/dev/null ||: ;;
-        less|lf|ncmpcpp|mpd-notificatio|vis|gotop)
-            tmux send-keys -t "$SESSION" 'q' ;;
+            tmux send-keys -t "$T" 'exit 0' ENTER 2>/dev/null ||: ;;
+        less|lf|ncmpcpp|mpd-notificatio|vis|gotop|htop|btop|top)
+            tmux send-keys -t "$T" 'q' ;;
         nano)
-            tmux send-keys -t "$SESSION" C-x ;;
+            tmux send-keys -t "$T" C-x ;;
         emacs*)
-            tmux send-keys -t "$SESSION" C-x C-c ;;
+            tmux send-keys -t "$T" C-x C-c ;;
         alsamixer)
-            tmux send-keys -t "$SESSION" ESCAPE ;;
-        watch|python)
-            tmux send-keys -t "$SESSION" C-c ;;
+            tmux send-keys -t "$T" Escape ;;
+        watch|python*)
+            tmux send-keys -t "$T" C-c ;;
+        fmz|fzf)
+            tmux send-keys -t "$T" C-q ;;
         *)
             notify-send "Couldn't kill '$CMD'"
             return 2 ;;

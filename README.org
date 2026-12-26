@@ -8,6 +8,10 @@
    - Scrollable, searchable, and all kinds of magic
    - Unkillable
    - Go search for tmux if you don't know...
+** Which terminals?
+   - Made for [[https://github.com/Naheel-Azawy/ntrm][ntrm]], and works with gtrm, st, urxvt and xterm
+   - =THETERM_TERM= chooses one, otherwise the first installed is used
+   - =--kill-window= needs an ntrm with =ntrm key= to end what ntrm itself draws, like fmz
 ** Installation
    #+begin_src shell 
   sudo make install
