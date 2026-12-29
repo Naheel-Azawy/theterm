@@ -345,12 +345,16 @@ info() {
 
 # Start a tmux session or attach to deattached session if any
 tmuxquick() {
+    # The client of tmux (and its server, if this starts it) runs for as long as
+    # the terminal does: not in this directory, which could then not be unmounted
+    dir=$PWD
+    cd / ||:
     if [ "$TS" ]; then
         # "=" makes tmux match the session name exactly, not as a prefix
         if tmux has-session -t "=$TS" 2>/dev/null; then
             exec tmux attach-session -t "=$TS"
         else
-            exec tmux new-session -s "$TS" "$@"
+            exec tmux new-session -c "$dir" -s "$TS" "$@"
         fi
     fi
     # Last detached session that is not ignored (one tmux call, one awk)
@@ -363,7 +367,7 @@ tmuxquick() {
                 END { print s }')
     # If no unattached sessions or args available, create new one
     if [ -z "$S" ] || [ $# != 0 ]; then
-        exec tmux new-session "$@"
+        exec tmux new-session -c "$dir" "$@"
     fi
     exec tmux attach-session -t "=$S"
 }
