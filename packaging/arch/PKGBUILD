@@ -1,0 +1,17 @@
+# Maintainer: Naheel Azawy
+pkgname=theterm
+pkgver=0.1
+pkgrel=1
+pkgdesc="Opens terminals in tmux, in the folder of the focused window"
+arch=(any)
+url=https://github.com/Naheel-Azawy/theterm
+license=(GPL-3.0-or-later)
+depends=(tmux xorg-xprop xdotool)
+optdepends=('ntrm: terminal' 'xterm: terminal')
+source=()
+
+# Builds the source tree this file is in
+package() {
+	cd "$startdir/../.."
+	make PREFIX=/usr DESTDIR="$pkgdir" install
+}
